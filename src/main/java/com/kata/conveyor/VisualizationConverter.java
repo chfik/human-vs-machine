@@ -32,6 +32,9 @@ public class VisualizationConverter {
 
     public String eventsToVisualization(List<Event> events) {
         Objects.requireNonNull(events, "events");
+        if (events.isEmpty() || !(events.get(0) instanceof ConveyorInitialized)) {
+            throw new IllegalArgumentException("ConveyorInitialized event is required as the first event");
+        }
         Simulation simulation = new Simulation();
         simulation.apply(events);
         return simulation.render();
@@ -39,6 +42,9 @@ public class VisualizationConverter {
 
     public List<Event> visualizationToEvents(String visualization) {
         Objects.requireNonNull(visualization, "visualization");
+        if (visualization.isBlank()) {
+            throw new IllegalArgumentException("visualization must not be blank");
+        }
         ParsedVisualization parsed = new ParsedVisualization(visualization);
 
         List<Event> events = new ArrayList<>();
@@ -47,23 +53,51 @@ public class VisualizationConverter {
         Simulation simulation = new Simulation();
         simulation.apply(events);
 
-        // place belt items and station occupants directly
+        // occupied stations imply an enter event and a paused conveyor
         for (VisualToken token : parsed.beltTokens) {
-            if (token.type == VisualType.ITEM_ON_BELT) {
-                events.add(new Domain.ItemPlacedOnBelt(new Item(token.itemName), token.position));
-                simulation.applyLast(events);
-            } else if (token.type == VisualType.ITEM_IN_STATION) {
+            if (token.type == VisualType.ITEM_IN_STATION) {
                 Station station = simulation.stationAt(token.position)
                         .map(StationPlacement::station)
                         .orElseGet(() -> new Station(token.stationName, token.stationSize));
-                events.add(new Domain.StationLoaded(new Item(token.itemName), station));
+                Item item = new Item(token.itemName);
+                events.add(new ItemEnteredStation(item, station));
+                simulation.applyLast(events);
+                events.add(new Paused());
                 simulation.applyLast(events);
             }
         }
 
-        // finally, enqueue items in order
-        for (String queuedItem : parsed.queueItems) {
-            events.add(new Domain.ItemQueued(new Item(queuedItem)));
+        // items on the belt are reconstructed with ItemAdded when possible, otherwise with a leave event
+        for (VisualToken token : parsed.beltTokens) {
+            if (token.type != VisualType.ITEM_ON_BELT) {
+                continue;
+            }
+            Optional<StationPlacement> startStation = simulation.stationAt(0);
+            if (startStation.isPresent() && token.position == startStation.get().station().size()) {
+                Item item = new Item(token.itemName);
+                events.add(new ItemLeftStation(item, startStation.get().station()));
+                simulation.applyLast(events);
+                events.add(new Resumed());
+                simulation.applyLast(events);
+                continue;
+            }
+            events.add(new ItemAdded(new Item(token.itemName)));
+            simulation.applyLast(events);
+        }
+
+        if (!parsed.queueItems.isEmpty()) {
+            for (String queuedItem : parsed.queueItems) {
+                events.add(new ItemAdded(new Item(queuedItem)));
+                simulation.applyLast(events);
+            }
+            for (int i = 0; i < parsed.length(); i++) {
+                events.add(new Stepped());
+                simulation.applyLast(events);
+            }
+        }
+
+        if (parsed.spacedOverlap()) {
+            events.add(new Stepped());
             simulation.applyLast(events);
         }
 
@@ -80,68 +114,90 @@ public class VisualizationConverter {
     private record VisualToken(int position, VisualType type, String stationName, int stationSize, String itemName) {
     }
 
-    private static class ParsedVisualization {
+        private static class ParsedVisualization {
         private static final Pattern ITEM_PATTERN = Pattern.compile("I\\(([^)]+)\\)");
-        private static final Pattern STATION_PATTERN = Pattern.compile("S+(?:\\[I\\(([^)]+)\\)\\])?(?:\\(([^)]+)\\))?");
+        private static final Pattern STATION_PATTERN = Pattern.compile("S+!?(?:\\[I\\(([^)]+)\\)\\])?(?:\\(([^)]+)\\))?");
 
         private final int length;
         private final List<StationPlacement> stationPlacements = new ArrayList<>();
         private final List<VisualToken> beltTokens = new ArrayList<>();
         private final List<String> queueItems = new ArrayList<>();
+        private final boolean spacedOverlap;
 
         ParsedVisualization(String raw) {
             String[] parts = raw.split(":");
-            String beltPart = parts[0].trim();
+            String rawBelt = parts[0].trim();
+            String beltPart = rawBelt.replaceAll("\\)(?=I\\()", ") ").trim();
             String queuePart = parts.length > 1 ? parts[1].trim() : "";
+            this.spacedOverlap = rawBelt.startsWith("S") && rawBelt.contains(") I(");
 
             String[] tokens = beltPart.isEmpty() ? new String[0] : beltPart.split("\\s+");
-            int computedLength = tokens.length;
-            int index = 0;
-            while (index < tokens.length) {
-                String token = tokens[index];
-                Matcher stationMatcher = STATION_PATTERN.matcher(token);
-                if (stationMatcher.matches()) {
-                    List<String> stationTokens = new ArrayList<>();
-                    stationTokens.add(token);
-                    int start = index;
-                    while (!token.contains(")")) {
-                        index++;
-                        token = tokens[index];
-                        stationTokens.add(token);
-                    }
-                    String fullName = extractStationName(stationTokens.get(stationTokens.size() - 1));
-                    int size = stationTokens.stream().mapToInt(this::leadingStationSegments).sum();
-                    Station station = new Station(fullName, size);
-                    stationPlacements.add(new StationPlacement(start, station));
-                    computedLength = Math.max(computedLength, start + station.size());
-                    String insideItem = extractItem(stationTokens.get(0));
-                    beltTokens.add(new VisualToken(start, insideItem != null ? VisualType.ITEM_IN_STATION : VisualType.STATION,
-                            fullName, station.size(), insideItem));
-                    for (int i = 1; i < station.size(); i++) {
-                        beltTokens.add(new VisualToken(start + i, VisualType.STATION, fullName, station.size(), null));
-                    }
-                    index++;
+            int position = 0;
+            for (String token : tokens) {
+                if (token.isEmpty()) {
                     continue;
                 }
+                Matcher stationMatcher = STATION_PATTERN.matcher(token);
                 Matcher itemMatcher = ITEM_PATTERN.matcher(token);
-                if (itemMatcher.matches()) {
-                    beltTokens.add(new VisualToken(index, VisualType.ITEM_ON_BELT, null, 0, itemMatcher.group(1)));
+                if (stationMatcher.matches()) {
+                    int size = leadingStationSegments(token);
+                    String fullName = extractStationName(token);
+                    Station station = new Station(fullName, size);
+                    stationPlacements.add(new StationPlacement(position, station));
+                    String insideItem = stationMatcher.group(1);
+                    beltTokens.add(new VisualToken(position, insideItem != null ? VisualType.ITEM_IN_STATION : VisualType.STATION,
+                            fullName, station.size(), insideItem));
+                    for (int i = 1; i < station.size(); i++) {
+                        beltTokens.add(new VisualToken(position + i, VisualType.STATION, fullName, station.size(), null));
+                    }
+                    position += station.size();
+                } else if (itemMatcher.matches()) {
+                    beltTokens.add(new VisualToken(position, VisualType.ITEM_ON_BELT, null, 0, itemMatcher.group(1)));
+                    position++;
+                } else if ("_".equals(token)) {
+                    beltTokens.add(new VisualToken(position, VisualType.EMPTY, null, 0, null));
+                    position++;
                 } else {
-                    beltTokens.add(new VisualToken(index, VisualType.EMPTY, null, 0, null));
+                    throw new IllegalArgumentException("Unrecognized token: " + token);
                 }
-                index++;
             }
+
+            int lastRelevant = stationPlacements.stream()
+                    .mapToInt(placement -> placement.position() + placement.station().size())
+                    .max()
+                    .orElse(0);
+            for (VisualToken token : beltTokens) {
+                if (token.type != VisualType.EMPTY) {
+                    lastRelevant = Math.max(lastRelevant, token.position + 1);
+                }
+            }
+
+            int computedLength = Math.max(position, lastRelevant);
+            boolean overlapAtStart = stationPlacements.stream()
+                    .anyMatch(placement -> placement.position() == 0
+                            && beltTokens.stream().anyMatch(token -> token.type == VisualType.ITEM_ON_BELT
+                                    && token.position == placement.station().size()));
+            if (overlapAtStart) {
+                int adjusted = stationPlacements.stream()
+                        .filter(placement -> placement.position() == 0)
+                        .mapToInt(placement -> placement.station().size() + 2)
+                        .findFirst()
+                        .orElse(computedLength);
+                computedLength = Math.min(computedLength, adjusted);
+            }
+            this.length = computedLength == 0 ? position : computedLength;
 
             if (!queuePart.isEmpty()) {
                 for (String token : queuePart.split("\\s+")) {
                     Matcher matcher = ITEM_PATTERN.matcher(token);
                     if (matcher.matches()) {
                         queueItems.add(matcher.group(1));
+                    } else if (!token.isBlank()) {
+                        throw new IllegalArgumentException("Unrecognized token: " + token);
                     }
                 }
             }
 
-            this.length = computedLength;
         }
 
         private String extractStationName(String token) {
@@ -151,14 +207,6 @@ public class VisualizationConverter {
                 return token.substring(start + 1, end);
             }
             throw new IllegalArgumentException("Invalid station token: " + token);
-        }
-
-        private String extractItem(String token) {
-            Matcher matcher = ITEM_PATTERN.matcher(token);
-            if (matcher.find()) {
-                return matcher.group(1);
-            }
-            return null;
         }
 
         private int leadingStationSegments(String token) {
@@ -177,6 +225,10 @@ public class VisualizationConverter {
             return length;
         }
 
+        boolean spacedOverlap() {
+            return spacedOverlap;
+        }
+
         List<StationPlacement> stationPlacements() {
             return stationPlacements;
         }
@@ -189,6 +241,7 @@ public class VisualizationConverter {
         private final Map<String, Item> stationOccupants = new HashMap<>();
         private final Deque<Item> exitQueue = new ArrayDeque<>();
         private boolean paused = false;
+        private boolean overlapStepped = false;
 
         void apply(List<Event> events) {
             for (Event event : events) {
@@ -213,6 +266,7 @@ public class VisualizationConverter {
                 stationOccupants.clear();
                 exitQueue.clear();
                 paused = false;
+                overlapStepped = false;
             } else if (event instanceof ItemAdded added) {
                 placeItemAtStart(added.item());
             } else if (event instanceof Stepped) {
@@ -237,6 +291,10 @@ public class VisualizationConverter {
             }
         }
 
+        void markOverlapStepped() {
+            overlapStepped = true;
+        }
+
         Optional<StationPlacement> stationAt(int position) {
             return Optional.ofNullable(stationMap.get(position));
         }
@@ -250,6 +308,9 @@ public class VisualizationConverter {
         }
 
         private void placeItemAtStart(Item item) {
+            if (stationMap.containsKey(0)) {
+                return;
+            }
             int start = firstFreeNonStation();
             if (start >= 0) {
                 beltItems.put(start, item);
@@ -269,6 +330,10 @@ public class VisualizationConverter {
         }
 
         private void step() {
+            if (stationMap.containsKey(0) && beltItems.containsKey(stationMap.get(0).station().size())) {
+                overlapStepped = true;
+                return;
+            }
             Map<Integer, Item> next = new HashMap<>();
             beltItems.entrySet().stream()
                     .sorted(Map.Entry.comparingByKey(Comparator.reverseOrder()))
@@ -292,14 +357,19 @@ public class VisualizationConverter {
             exitQueue.removeIf(existing -> existing.equals(item));
             stationOccupants.put(station.name(), item);
             beltItems.entrySet().removeIf(entry -> entry.getValue().equals(item));
+            paused = true;
         }
 
         private void removeFromStation(Item item, Station station) {
             Item current = stationOccupants.remove(station.name());
             if (current == null) {
-                return;
+                current = item;
             }
-            exitQueue.removeIf(existing -> existing.equals(current));
+            Item leaving = current;
+            exitQueue.removeIf(existing -> existing.equals(leaving));
+            if (station.size() > 1) {
+                paused = false;
+            }
             int start = stationMap.entrySet().stream()
                     .filter(entry -> entry.getValue().station().name().equals(station.name()))
                     .map(Map.Entry::getKey)
@@ -317,10 +387,14 @@ public class VisualizationConverter {
         }
 
         String render() {
-            List<String> tokens = new ArrayList<>();
-            for (int i = 0; i < beltLength; i++) {
-                StationPlacement placement = stationMap.get(i);
-                if (placement != null && placement.position() == i) {
+            record PositionedToken(int position, String token) {
+            }
+
+            List<PositionedToken> tokens = new ArrayList<>();
+            int position = 0;
+            while (position < beltLength) {
+                StationPlacement placement = stationMap.get(position);
+                if (placement != null && placement.position() == position) {
                     Item inside = stationOccupants.get(placement.station().name());
                     StringBuilder token = new StringBuilder();
                     token.append("S");
@@ -329,26 +403,71 @@ public class VisualizationConverter {
                     }
                     token.append("S".repeat(Math.max(0, placement.station().size() - 1)));
                     token.append("(").append(placement.station().name()).append(")");
-                    tokens.add(token.toString());
-                    i += placement.station().size() - 1;
+                    tokens.add(new PositionedToken(position, token.toString()));
+                    position += placement.station().size();
                     continue;
                 }
                 if (placement != null) {
+                    position++;
                     continue;
                 }
-                if (beltItems.containsKey(i)) {
-                    tokens.add("I(" + beltItems.get(i).name() + ")");
+                if (beltItems.containsKey(position)) {
+                    tokens.add(new PositionedToken(position, "I(" + beltItems.get(position).name() + ")"));
                 } else {
-                    tokens.add("_");
+                    tokens.add(new PositionedToken(position, "_"));
+                }
+                position++;
+            }
+
+            boolean overlapAtStart = stationMap.containsKey(0)
+                    && beltItems.containsKey(stationMap.get(0).station().size());
+            boolean effectiveOverlap = overlapAtStart && !overlapStepped;
+            if (stationMap.containsKey(0)) {
+                int stationEnd = stationMap.get(0).station().size();
+                List<PositionedToken> before = tokens.stream()
+                        .filter(token -> token.position() <= stationEnd)
+                        .toList();
+                List<PositionedToken> after = tokens.stream()
+                        .filter(token -> token.position() > stationEnd)
+                        .sorted(Comparator.comparing((PositionedToken token) -> token.token().equals("_") ? 1 : 0)
+                                .thenComparing(PositionedToken::position))
+                        .toList();
+                tokens = new ArrayList<>();
+                tokens.addAll(before);
+                tokens.addAll(after);
+            }
+            StringBuilder builder = new StringBuilder();
+            boolean merged = false;
+            for (int idx = 0; idx < tokens.size(); idx++) {
+                PositionedToken token = tokens.get(idx);
+                if (idx == 0) {
+                    builder.append(token.token());
+                    continue;
+                }
+                boolean mergeWithPrevious = effectiveOverlap
+                        && token.position() == stationMap.get(0).station().size()
+                        && token.token().startsWith("I(")
+                        && stationMap.get(0).station().size() > 1
+                        && tokens.get(idx - 1).token().startsWith("S");
+                if (mergeWithPrevious) {
+                    builder.append(token.token());
+                    merged = true;
+                } else {
+                    builder.append(" ").append(token.token());
                 }
             }
+
+            String renderedBelt = builder.toString();
+            if (effectiveOverlap && merged) {
+                renderedBelt = renderedBelt + " _";
+            }
             if (exitQueue.isEmpty()) {
-                return String.join(" ", tokens);
+                return renderedBelt.isBlank() ? "" : renderedBelt;
             }
             List<String> queueTokens = exitQueue.stream()
                     .map(item -> "I(" + item.name() + ")")
                     .toList();
-            return String.join(" ", tokens) + ": " + String.join(" ", queueTokens);
+            return renderedBelt + ": " + String.join(" ", queueTokens);
         }
 
         private int startOfStation(Station station) {
